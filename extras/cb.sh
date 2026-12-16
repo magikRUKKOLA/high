@@ -109,7 +109,7 @@ selected=$(awk -F'\t' '
   if [ ! -t 1 ]; then cat "${content_file}"; 
   else
     echo "" >&2
-    xclip -selection clipboard <"${content_file}" &&
+    { [ -n "$DISPLAY" ] && xclip -selection clipboard || tmux load-buffer -; } < "${content_file}" &&
     printf "\033[1;32m✓\033[0m Copied block \033[1;36m%d\033[0m (\033[1;33m%s\033[0m, \033[1;35m%d lines\033[0m) to clipboard\n" \
     "${block_id}" "$(awk -F'\t' -v id="${block_id}" '$1==id{print $4}' "${TEMP_FILE}")" "${actual_lines}" >&2 
   fi
