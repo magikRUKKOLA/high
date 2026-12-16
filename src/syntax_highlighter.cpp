@@ -30,7 +30,6 @@ static Loader* g_loader = nullptr;
 
 void set_loader_for_highlighter(Loader* loader) {
     g_loader = loader;
-    set_common_loader(loader);
 }
 
 std::string SyntaxHighlighter::StreamingHighlighter::apply_simple_ansi(const std::string& text) {
@@ -83,7 +82,14 @@ std::string SyntaxHighlighter::StreamingHighlighter::apply_simple_ansi(const std
                 backtick_count++;
                 i++;
             }
-            
+
+            // A run of three or more backticks is a code fence, not inline
+            // code. Treating it as one consumed the "```" as an opener and
+            // inverted every character up to the next backtick.
+            if (backtick_count >= 3) {
+                result += std::string(backtick_count, '`');
+            } else {
+
             size_t content_start = i;
             size_t search_pos = content_start;
             size_t content_end = std::string::npos;
@@ -115,6 +121,7 @@ std::string SyntaxHighlighter::StreamingHighlighter::apply_simple_ansi(const std
             } else {
                 result += std::string(backtick_count, '`');
             }
+            }   // end inline-code (single/double backticks only)
         }
 
         // strikethrough ~~text~~
@@ -158,6 +165,14 @@ void SyntaxHighlighter::StreamingHighlighter::show_ghost(const std::string& text
     size_t text_width = calculate_display_width_no_ansi(text);
     size_t lines_needed = (text_width + term_width - 1) / term_width;
     if (lines_needed == 0) lines_needed = 1;
+
+    // Same rule as output_formatter: a ghost taller than the screen cannot be
+    // redrawn in place, so don't try. See show_ghost_text() there.
+    if (!::ghost_fits_on_screen(text)) {
+        Logger::debug("[Ghost] Ghost taller than the screen - skipping inline replace");
+        clear_ghost();
+        return;
+    }
 
     if (ghost_active_ && last_term_width_ != term_width) {
         Logger::debug("[Ghost] Terminal resized %zu -> %zu, clearing old ghost (%zu lines)",

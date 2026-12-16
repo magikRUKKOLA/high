@@ -14,6 +14,7 @@ public:
     
     // Getters
     std::string get_api_base() const;
+    std::string get_auth_token() const;   // HIGH_AUTH_TOKEN: sent upstream as Authorization
     std::string get_config_dir() const;
     std::string get_http_proxy() const;
     std::string get_system_role() const;
@@ -30,6 +31,7 @@ public:
 
     // Setters
     void set_api_base(const std::string& val);
+    void set_auth_token(const std::string& val);   // HIGH_AUTH_TOKEN
     void set_http_proxy(const std::string& val);
     void set_system_role(const std::string& val);
     void set_max_tokens(int val);
@@ -46,6 +48,7 @@ private:
     
     mutable std::mutex mutex;
     std::string api_base{"http://localhost:8080/v1"};
+    std::string auth_token;   // HIGH_AUTH_TOKEN
     std::string config_dir;
     std::string http_proxy;
     std::string system_role{"You are a helpful assistant."};

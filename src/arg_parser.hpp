@@ -11,6 +11,10 @@ struct Args {
     bool list_models = false;
     std::string show_title;
     bool show_last = false;
+
+    // -tk/--tokens: print a token count instead of showing anything. The
+    // subject is whatever -s/-S names, or piped stdin when neither is given.
+    bool count_tokens = false;
     std::string continue_title;
     std::string prompt;
     std::string log_file;
@@ -26,6 +30,17 @@ struct Args {
     bool debug_logging = false;
     int tab_width = 0;  // 0 = use config default
     bool show_banner = false;
+
+    // Router monitor mode (see router_watch.hpp): --watch / --status
+    bool watch_router = false;
+    bool status_once = false;
+    std::string router_url;
+    std::string watch_session;   // --session: only follow this client/session
+
+    // Transparent proxy mode (see mitm_proxy.hpp)
+    bool mitm = false;
+    std::string mitm_upstream;   // host:port of the real server
+    std::string mitm_listen;     // port, or host:port, to listen on
 };
 
 class ArgParser {

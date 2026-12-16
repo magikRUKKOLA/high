@@ -1,0 +1,23 @@
+# Set default behavior to automatically normalize line endings
+* text=auto
+
+# Explicitly declare source files as text
+*.cpp text
+*.hpp text
+*.h text
+*.c text
+
+# Shell scripts
+*.sh text eol=lf
+
+# Makefiles
+Makefile text eol=lf
+
+# Documentation
+*.md text
+*.1 text
+
+# Binary files
+*.deb binary
+*.o binary
+high binary

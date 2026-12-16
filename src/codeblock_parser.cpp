@@ -250,6 +250,30 @@ std::string CodeBlockParser::resolve_language_from_extension(const std::string& 
     return "";
 }
 
+// Language for a file path, from its extension. Used to highlight the
+// contents of a file an agent read: the tool call names the path, and that
+// is all there is to go on.
+std::string CodeBlockParser::language_for_path(const std::string& path) {
+    if (path.empty()) return "";
+
+    // The extension is what follows the last dot in the final component -
+    // a dot in a directory name ("/home/x.y/main") must not count.
+    size_t slash = path.find_last_of('/');
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    if (dot == std::string::npos || dot + 1 >= base.size()) return "";
+
+    // filetypes.conf lists extensions without the dot ("lua", not ".lua"),
+    // and it does not cover every language highlight knows - "lua" itself
+    // is missing from this box's copy. Fall back to the extension as a
+    // language name, which is what `highlight -S` accepts.
+    load_filetype_mappings();
+    const std::string ext = base.substr(dot + 1);
+    std::string lang = resolve_language_from_extension(ext);
+    if (lang.empty()) lang = to_lower(ext);
+    return is_language_supported(lang) ? lang : "";
+}
+
 bool CodeBlockParser::is_language_supported(const std::string& lang) {
     if (lang.empty()) return false;
     
@@ -449,28 +473,29 @@ CodeBlockParser::ParseResult CodeBlockParser::parse_next(
                     return result;
                 }
                 else if (!is_newline_or_end && indent == current_state.fence_indent) {
-                    // Not a close fence because there's text after ```,
-                    // AND the indent matches the current block.
-                    // Treat it as an opening fence for a nested block.
-                    size_t newline_pos = data.find('\n', check_pos);
-                    if (newline_pos == std::string::npos) {
-                        if (!is_final) {
-                            result.type = ParseResult::NEED_MORE_DATA;
-                            return result;
-                        }
-                        newline_pos = data.size();
-                    }
-                    
-                    std::string after_fence = data.substr(check_pos + 3, newline_pos - (check_pos + 3));
-                    std::string lang = extract_language_from_fence(after_fence);
+                    // ``` with text after it on the same line. The fence
+                    // itself still closes the block - treating this as a
+                    // nested opening invented closures that were never in
+                    // the data (formatted output then disagreed with --raw).
+                    size_t advance = check_pos + 3 - pos;
+                    result.type = ParseResult::CLOSE_FENCE;
+                    result.advance_by = advance;
+                    result.fence_indent = current_state.fence_indent;
 
-                    size_t advance = newline_pos - pos + 1;
-                    current_state.depth++;
-                    current_state.indent_stack.push_back(indent);
-                    current_state.fence_indent = indent;
-                    result.language = lang;
-                    set_result(ParseResult::OPEN_FENCE_COMPLETE, advance);
-                    Logger::debug("[CB] NESTED OPEN_FENCE accepted, lang='%s', depth=%zu", lang.c_str(), current_state.depth);
+                    if (current_state.depth > 1) {
+                        current_state.depth--;
+                        if (!current_state.indent_stack.empty()) {
+                            current_state.indent_stack.pop_back();
+                            current_state.fence_indent = current_state.indent_stack.back();
+                        }
+                    } else {
+                        current_state.type = State::NONE;
+                        current_state.fence_indent = 0;
+                        current_state.depth = 0;
+                        current_state.indent_stack.clear();
+                    }
+
+                    Logger::debug("[CB] CLOSE_FENCE accepted (text follows), depth=%zu", current_state.depth);
                     return result;
                 }
                 else {

@@ -32,6 +32,10 @@ public:
     static void load_supported_languages();
     static void load_filetype_mappings();
     static bool is_language_supported(const std::string& lang);
+
+    // Language for a file path, from its extension ("src/main.cpp" -> "cpp").
+    // Empty when the extension maps to nothing highlight knows.
+    static std::string language_for_path(const std::string& path);
     static ParseResult parse_next(const std::string& data, size_t pos, State& current_state, bool is_final = false);
     
 private:

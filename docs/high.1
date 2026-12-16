@@ -94,8 +94,43 @@ Strip <think> ... </think> tags from assistant output (DeepSeek-R1 style)
 .BR \-v ", " \-\-version
 Show version information
 .TP
-.BR \-h ", " \-\-help
-Show help message
+.BR \-d ", " \-\-debug
+Enable debug logging (verbose diagnostics on stderr)
+.TP
+.BR \-tk ", " \-\-tokens
+Count tokens instead of showing the conversation: with \fB\-s\fR/\fB\-S\fR
+for a saved one, otherwise for stdin
+.TP
+.B \-\-banner
+Show the animated banner (also used as a TUI smoke test)
+.SH ROUTER MONITOR
+Follow an llm.lua router: what it is serving, to whom, and how fast.
+.TP
+.B \-\-watch [\fIURL\fR]
+Live view of the router's requests and streams (default
+http://127.0.0.1:8042). The first concurrent request keeps the terminal;
+any further one is written to \fI<config>/watch/client-N.log\fR so two
+conversations never interleave in one window.
+.TP
+.B \-\-status [\fIURL\fR]
+Print one router snapshot (backends, in-flight requests, counters) and exit
+.TP
+.BR \-\-session " " \fISUBSTR\fR
+With \fB\-\-watch\fR: only follow requests whose client, user agent or model
+contains SUBSTR
+.SH MITM MODE
+Transparent proxy: point a client at high and watch the traffic it sends.
+.TP
+.B \-\-mitm
+Proxy traffic between a client and an upstream server, rendering each
+exchange as it streams. The first concurrent client keeps the terminal;
+further ones are written to \fI<config>/mitm/client-N.log\fR
+.TP
+.BR \-\-upstream " " \fIHOST:PORT\fR
+Server to forward to (default 127.0.0.1:8080)
+.TP
+.BR \-\-listen " " \fIPORT\fR
+Port to listen on (default 8081). Binds loopback unless a host is given
 .SH CONVERSATION MODES
 .TP
 .B \-c TITLE

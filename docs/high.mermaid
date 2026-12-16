@@ -4,7 +4,7 @@ flowchart TD
     %% ========================================================================
     subgraph L0 ["User & Environment"]
         U("[User executes: high [options] [prompt]]") --> Argv["argv[] / argc"]
-        Env["Environment Variables<br/>LLM_API_BASE / LLM_VERBOSE<br/>HIGH_PREVIEW_CODE / LLM_TAB_WIDTH<br/>LLM_TAB_WIDTH / HTTP_PROXY"]
+        Env["Environment Variables<br/>LLM_API_BASE / HIGH_AUTH_TOKEN<br/>LLM_VERBOSE / HIGHLIGHT_PREVIEW<br/>HIGH_PREVIEW_CODE / LLM_TAB_WIDTH<br/>HTTP_PROXY"]
     end
 
     %% ========================================================================
@@ -47,7 +47,7 @@ flowchart TD
     %% LAYER 4: CURL / RETRY / SSE INGEST
     %% ========================================================================
     subgraph L4 ["CURL Retry Loop & SSE Ingest"]
-        SendReq --> CurlSetup["setup_curl_common()<br/>Proxy / User-Agent / error_buffer"]
+        SendReq --> CurlSetup["setup_curl_common()<br/>Proxy / User-Agent / error_buffer<br/>Authorization: Bearer HIGH_AUTH_TOKEN (if set)"]
         CurlSetup --> Perform["curl_easy_perform()<br/>xferinfo_callback checks g_running atomic"]
         Perform --> RetryGate{"Result?"}
         RetryGate -->|HTTP 502/503/504<br/>attempt < max_retries| Backoff["Sleep 1000ms<br/>SSEParser::clear() ← FIX<br/>Reset buffer + tool_state + in_reasoning"]
@@ -249,9 +249,17 @@ flowchart TD
         ListFlow --> Count["ConversationManager::count_conversations()<br/>Fast: directory iteration only"]
         Count --> Paginate["ConversationManager::list_conversations_page()<br/>1. Scan filenames + mtime (no JSON parse)<br/>2. Sort by mtime desc<br/>3. Parse JSON metadata ONLY for visible page"]
         Paginate --> TTYCheck{"isatty(stdin) && isatty(stdout) ?"}
-        TTYCheck -->|Yes| Interactive["UIManager::select_conversation_interactive()<br/>Raw termios mode: ICANON off, ECHO off"]
+        TTYCheck -->|Yes| Interactive["UIManager::select_conversation_interactive()<br/>Raw termios mode: ICANON/ECHO/ISIG off<br/>Ctrl+C read as a byte, not SIGINT"]
         Interactive --> Nav["Input loop: read() + poll()<br/>Escape sequence parser:<br/>Read up to 3 bytes after ESC<br/>Param accumulation for ~ sequences"]
         Nav --> Render["render_menu()<br/>For each visible item:<br/>- trim_to_width() with ANSI width calc<br/>- calculate_line_count() for wrapping<br/>- Selected row: \\033[7m\\033[1m (reverse+bright)"]
+        Render --> MetaCache["Per-row metadata<br/>ConversationManager::load_conversation_info()<br/>SQLite cache keyed by title+mtime<br/>(model/interrupted without a JSON parse on a hit)"]
+        MetaCache --> Tokens["Token count from search-index.db<br/>APIClient::count_tokens() at save time<br/>POST /tokenize -> tokens column"]
+        Render --> Preview["Preview of the highlighted row<br/>ConversationManager::load_preview()<br/>first + newest message, role-labelled"]
+        MetaCache --> DeleteKey{"'d' pressed?"}
+        DeleteKey -->|Yes| ConfirmDelete["Confirm prompt [y/N]<br/>ConversationManager::delete_conversation()<br/>+ SearchIndex::remove()"]
+        DeleteKey -->|No| FooterFix
+        Preview --> FooterFix
+        ConfirmDelete --> FooterFix
         Render --> FooterFix["FIX: \\033[0m before footer<br/>Prevents footer inheriting reverse video"]
         FooterFix --> Footer["Print footer:<br/>\\033[2m(Page N of M) [n=next, p=prev]\\033[22m"]
         Interactive -->|Enter| ShowFlow

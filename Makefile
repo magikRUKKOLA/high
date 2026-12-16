@@ -29,6 +29,30 @@ ifeq ($(UNAME_S),Darwin)
     CXXFLAGS += -mmacosx-version-min=10.15
 endif
 
+# Optional SQLite-backed index (conversation search + token/metadata cache).
+#
+# Probed at build time: when libsqlite3 is available it is compiled in, so
+# conversation token counts and display metadata are cached instead of being
+# recomputed on every run (without it the lister re-counts tokens via
+# /tokenize each time).  A build without sqlite3 still works - search falls
+# back to the progressive scan.
+HAVE_SQLITE := $(shell printf '#include <sqlite3.h>\nint main(){return 0;}\n' | \
+    $(CXX) -x c++ - -lsqlite3 -o /dev/null >/dev/null 2>&1 && echo yes)
+ifeq ($(HAVE_SQLITE),yes)
+    CXXFLAGS += -DHIGH_HAVE_SQLITE
+    LDFLAGS += -lsqlite3
+endif
+
+# Optional zlib: decompress gzip-encoded responses in --mitm so they display.
+# Without it a server that honours Accept-Encoding: gzip shows nothing (the
+# body is opaque).  Probed the same way as sqlite above.
+HAVE_ZLIB := $(shell printf '#include <zlib.h>\nint main(){return 0;}\n' | \
+    $(CXX) -x c++ - -lz -o /dev/null >/dev/null 2>&1 && echo yes)
+ifeq ($(HAVE_ZLIB),yes)
+    CXXFLAGS += -DHIGH_HAVE_ZLIB
+    LDFLAGS += -lz
+endif
+
 # Directories
 SRCDIR := src
 PREFIX := /usr/local
@@ -197,16 +221,25 @@ deb-check:
 # Verification
 # =============================================================================
 
-.PHONY: test verify pre-publish
+.PHONY: test test-python test-tui test-watch-render verify pre-publish
 
-test:
-				@echo "=== Running Tests ==="
-				@make clean > /dev/null 2>&1
-				@make > /dev/null 2>&1 && echo "✓ Build passed" || (echo "✗ Build failed"; exit 1)
-				@./high --version > /dev/null 2>&1 && echo "✓ Version check passed" || (echo "✗ Version check failed"; exit 1)
-				@./high --help > /dev/null 2>&1 && echo "✓ Help check passed" || (echo "✗ Help check failed"; exit 1)
-				@make clean > /dev/null 2>&1
-				@echo "=== All Tests Passed ==="
+# Everything that needs no server: the Python suites (proxy, watch, CLI,
+# TUI) plus a smoke check of the binary itself.
+test: $(TARGET)
+	@echo "=== Running tests ==="
+	@python3 -m pytest tests/ -q
+	@./high --version > /dev/null 2>&1 && echo "✓ Version check passed" || (echo "✗ Version check failed"; exit 1)
+	@./high --help > /dev/null 2>&1 && echo "✓ Help check passed" || (echo "✗ Help check failed"; exit 1)
+
+# The interactive lister needs a pseudo-terminal; tests/tui/harness.py
+# provides one.
+test-tui: $(TARGET)
+	@python3 -m pytest tests/tui -q
+
+# Rendering regression for --watch against a live router. Needs LLM_API_KEY
+# and skips itself when it is not set, so `make test` stays offline-safe.
+test-watch-render:
+	@sh tests/watch_render_test.sh
 
 verify:
 				@echo "=== Verification ==="

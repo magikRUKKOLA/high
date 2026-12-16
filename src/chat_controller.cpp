@@ -163,8 +163,11 @@ void ChatController::process_single_message(const std::string& model,
                 for (size_t i = 0; i < ev.data.size(); i += stream_chunk_size) {
                     size_t chunk_len = std::min(stream_chunk_size, ev.data.size() - i);
                     std::string chunk = ev.data.substr(i, chunk_len);
-                    if (!format_output) { 
-                        std::cout << expand_tabs(chunk) << std::flush; 
+                    if (!format_output) {
+                        // Unformatted output goes straight to the terminal:
+                        // an escape sequence in the answer would drive it.
+                        std::cout << expand_tabs(sanitize_for_terminal(chunk))
+                                  << std::flush;
                     }
                     else { process_format_buffer(chunk, format_ctx, Config::instance().get_highlight_theme(), false); }
 
@@ -173,15 +176,23 @@ void ChatController::process_single_message(const std::string& model,
                     if (stream_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(stream_delay_ms));
                 }
             } else {
-                if (!format_output) { 
-                    std::cout << expand_tabs(ev.data) << std::flush; 
-                    return; 
+                if (!format_output) {
+                    std::cout << expand_tabs(sanitize_for_terminal(ev.data))
+                              << std::flush;
+                    return;
                 }
                 process_format_buffer(ev.data, format_ctx, Config::instance().get_highlight_theme(), false);
                 if (stream_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(stream_delay_ms));
             }
         } else if (ev.type == SSEParser::EventType::TOOL_CALL) {
-            if (!ev.tool_name.empty()) std::cerr << "[Tool: " << ev.tool_name << "]" << std::flush;
+            if (!ev.tool_name.empty())
+                std::cerr << "[Tool: " << sanitize_for_terminal(ev.tool_name)
+                          << "]" << std::flush;
+        } else if (ev.type == SSEParser::EventType::ERROR) {
+            // The router could not finish the answer - it says so in an error
+            // frame. Showing nothing left a truncated reply looking complete.
+            std::cout << "\n[router] "
+                      << sanitize_for_terminal(ev.data) << "\n" << std::flush;
         }
     });
 
@@ -196,6 +207,15 @@ void ChatController::process_single_message(const std::string& model,
     bool success = APIClient::send_chat_request(model, full_history, parser, g_running);
     loader.stop();
 
+    // A 200 that carried nothing - an HTML error page from a proxy in front
+    // of the model, or an empty body - is not an answer. Without this the
+    // run printed nothing at all and saved an exchange with no reply.
+    if (success && !got_response) {
+        Logger::error("The server returned no content "
+                      "(is that endpoint a chat API?)");
+        success = false;
+    }
+
     Logger::debug("[Chat] Request finished. Success: %d, g_interrupted: %d", success, g_interrupted.load());
 
     if (format_ctx.highlighter.is_active()) {
@@ -208,17 +228,11 @@ void ChatController::process_single_message(const std::string& model,
         Logger::error("Request failed (network error or API issue)");
     }
 
-    if ( success ) {
-        auto start = std::chrono::steady_clock::now();
-        while (!done && g_running) {
-            auto elapsed = std::chrono::steady_clock::now() - start;
-            if (std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() > config.get_timeout()) {
-                Logger::error("Response timeout");
-                return;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-    }
+    // The request has returned, so the stream is over: a [DONE] marker can
+    // only have arrived while it was running. Waiting for one that never came
+    // spun here until the configured timeout - ten hours by default - which
+    // is what any server other than llama.cpp's own SSE (one that just closes
+    // the connection) made high do.
 
     if (in_reasoning) {
         if (format_output)
@@ -250,6 +264,17 @@ void ChatController::process_single_message(const std::string& model,
         should_save = UIManager::prompt_save_interrupted();
     }
 
+    // A request that failed before producing anything - a rejected key, an
+    // unreachable backend - leaves a conversation holding nothing but the
+    // prompt. Saving those filled the list with entries like "run it" and no
+    // answer at all (93 of 200 in one config dir). An interrupt is different:
+    // there the prompt is what the user typed and may want back.
+    if (!success && !was_interrupted && !was_terminated &&
+        assistant_response.empty()) {
+        Logger::debug("[Chat] Request failed with no output; not saving");
+        should_save = false;
+    }
+
     if (should_save && full_history.size() > history.size()) {
         if (!assistant_response.empty()) full_history.push_back({"assistant", assistant_response});
         std::string title = save_title.empty() ? ConversationManager::generate_title() : save_title;
@@ -259,9 +284,10 @@ void ChatController::process_single_message(const std::string& model,
         std::cout << "\n" << std::flush;
 
         if (mark_interrupted) {
-            std::cerr << "[Conversation saved (incomplete): " << title << "]\n";
+            std::cerr << "[Conversation saved (incomplete): "
+                      << sanitize_for_terminal(title) << "]\n";
         } else {
-            std::cerr << "[Conversation: " << title << "]\n";
+            std::cerr << "[Conversation: " << sanitize_for_terminal(title) << "]\n";
         }
     } else if (!should_save) {
         std::cout << "\n" << std::flush;  // ← Also add here for consistency

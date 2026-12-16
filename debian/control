@@ -1,0 +1,33 @@
+Source: high
+Section: utils
+Priority: optional
+Maintainer: magikRUKKOLA <magikRUKKOLA@proton.me>
+Build-Depends: debhelper-compat (= 13),
+               g++ (>= 7),
+               libcurl4-openssl-dev | libcurl-dev,
+               libjansson-dev,
+               libsqlite3-dev,
+               zlib1g-dev
+Standards-Version: 4.6.0
+Homepage: https://github.com/magikRUKKOLA/high
+Rules-Requires-Root: no
+
+Package: high
+Architecture: any
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         highlight (>= 4.0)
+Recommends: xclip
+Suggests: html2text
+Description: Terminal-based LLM chat interface with low-latency streaming
+ high is a minimalist, terminal-based interface for Large Language Models
+ (LLMs) designed for low-latency feedback. It features zero-latency
+ streaming with preview mode, smart syntax highlighting, conversation
+ management, and seamless Unix pipeline integration.
+ .
+ Features:
+  - Zero-latency streaming with ghost text preview
+  - Automatic syntax highlighting via highlight utility
+  - Conversation management with JSON storage
+  - Interactive TUI for browsing history
+  - Full Unix pipeline integration

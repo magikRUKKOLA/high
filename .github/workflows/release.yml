@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          g++ \
+          libcurl4-openssl-dev \
+          libjansson-dev \
+          libsqlite3-dev \
+          zlib1g-dev
+    
+    - name: Build
+      run: make
+    
+    - name: Create release archive
+      run: |
+        tar czvf high-${{ github.ref_name }}.tar.gz \
+          high \
+          README.md \
+          LICENSE \
+          Makefile
+    
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v1
+      with:
+        files: |
+          high-${{ github.ref_name }}.tar.gz
+        generate_release_notes: true
+        draft: false
+        prerelease: false
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  debian-release:
+    runs-on: ubuntu-latest
+    container: debian:stable
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Install build dependencies
+      run: |
+        apt-get update
+        apt-get install -y \
+          debhelper \
+          g++ \
+          libcurl4-openssl-dev \
+          libjansson-dev \
+          libsqlite3-dev \
+          zlib1g-dev \
+          highlight \
+          python3-pytest \
+          devscripts
+    
+    - name: Build Debian package
+      run: make deb-build
+    
+    - name: Upload release asset
+      uses: softprops/action-gh-release@v1
+      with:
+        files: ../high_*.deb
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

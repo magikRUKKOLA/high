@@ -81,6 +81,8 @@ private:
                   << "  -l, --list           List saved conversations\n"
                   << "  -s, --show TITLE     Show a saved conversation\n"
                   << "  -S, --show-last      Show last saved conversation\n"
+                  << "  -tk, --tokens       Count tokens instead of showing: with\n"
+                  << "                      -s/-S for a conversation, else stdin\n"
                   << "  -x, --http-proxy URL HTTP proxy\n"
                   << "  -f, --format         Enable markdown formatting\n"
                   << "  -r, --raw            Output raw JSON (for debugging)\n"
@@ -97,6 +99,24 @@ private:
                   << "      --tab-width N    Tab width in spaces (default: 8, env: LLM_TAB_WIDTH)\n"
                   << "      --config-dump    Output config as env variables\n"
                   << "      --remove-think-tags  Strip think tags from assistant output\n"
+                  << "\nRouter monitor (llm.lua):\n"
+                  << "      --watch [URL]        Follow the router: status panel + events\n"
+                  << "                           (default http://127.0.0.1:8042)\n"
+                  << "      --status [URL]       Print one router snapshot and exit\n"
+                  << "      --session SUBSTR     With --watch: only follow one session.\n"
+                  << "                           Matches the router's session key, or a\n"
+                  << "                           client/UA/model substring. Without it,\n"
+                  << "                           --watch lists what is in flight and asks\n"
+                  << "                           which to follow (prints the list when\n"
+                  << "                           stdout is not a terminal)\n"
+                  << "\nMITM (transparent proxy) mode:\n"
+                  << "      --mitm               Proxy traffic and display it\n"
+                  << "      --upstream HOST:PORT Server to forward to (default 127.0.0.1:8080)\n"
+                  << "      --listen PORT        Port to listen on (default 8081)\n"
+                  << "\nExamples:\n"
+                  << "  high --mitm --upstream 127.0.0.1:8080 --listen 8081\n"
+                  << "  # then point your client at http://127.0.0.1:8081/v1\n"
+                  << "\nOther options:\n"
                   << "  -v, --version        Show version information\n"
                   << "  -h, --help           Show help\n"
                   << "  --banner             Show banner (/test TUI)\n"
@@ -165,6 +185,7 @@ Args ArgParser::parse(int argc, char* argv[]) {
             if (i+1 < argc) args.show_title = argv[++i]; 
         }
         else if (arg == "-S" || arg == "--show-last") { handler.handle('S'); }
+        else if (arg == "-tk" || arg == "--tokens") { args.count_tokens = true; }
         else if (arg == "-x" || arg == "--http-proxy") { 
             if (i+1 < argc) Config::instance().set_http_proxy(argv[++i]); 
         }
@@ -223,6 +244,37 @@ Args ArgParser::parse(int argc, char* argv[]) {
             args.config_dump = true;
         } else if (arg == "-d" || arg == "--debug") {
             handler.handle('d');
+        } else if (arg == "--watch" || arg == "--status") {
+            // Optional URL argument: --watch [http://host:port]
+            const bool is_watch = (arg == "--watch");
+            std::string url;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                url = argv[++i];
+            }
+            args.watch_router = is_watch;
+            args.status_once = !is_watch;
+            args.router_url = url.empty() ? "http://127.0.0.1:8042" : url;
+        } else if (arg == "--session") {
+            // A bare --session means "no filter": watch lists the sessions
+            // in flight and asks which one to follow. It used to fall
+            // through to "Unknown option", which read like a typo.
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                args.watch_session = argv[++i];
+            }
+        } else if (arg == "--mitm") {
+            args.mitm = true;
+        } else if (arg == "--upstream") {
+            if (i + 1 >= argc) {
+                Logger::error("--upstream requires host:port");
+                exit(1);
+            }
+            args.mitm_upstream = argv[++i];
+        } else if (arg == "--listen") {
+            if (i + 1 >= argc) {
+                Logger::error("--listen requires a port or host:port");
+                exit(1);
+            }
+            args.mitm_listen = argv[++i];
         } else if (arg == "--remove-think-tags") {
             args.remove_think_tags = true;
         } else if (!arg.empty() && arg[0] != '-') {

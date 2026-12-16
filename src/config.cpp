@@ -24,6 +24,9 @@ void Config::load_from_env() {
     if (const char* env = std::getenv("LLM_API_BASE")) {
         api_base = env;
     }
+    if (const char* env = std::getenv("HIGH_AUTH_TOKEN")) {
+        auth_token = env;
+    }
     if (const char* env = std::getenv("LLM_CONFIG_DIR")) {
         config_dir = env;
     }
@@ -86,6 +89,9 @@ void Config::dump_as_env(std::ostream& out) const {
     out << "# Date: " << __DATE__ << " " << __TIME__ << "\n\n";
     
     out << "export LLM_API_BASE=\"" << api_base << "\"\n";
+    if (!auth_token.empty()) {
+        out << "export HIGH_AUTH_TOKEN=\"" << auth_token << "\"\n";
+    }
     out << "export LLM_CONFIG_DIR=\"" << config_dir << "\"\n";
     
     if (!http_proxy.empty()) {
@@ -146,6 +152,11 @@ void Config::dump_as_env(std::ostream& out) const {
 std::string Config::get_api_base() const {
     std::lock_guard<std::mutex> lock(mutex);
     return api_base;
+}
+
+std::string Config::get_auth_token() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return auth_token;
 }
 
 std::string Config::get_config_dir() const {
@@ -216,6 +227,11 @@ int Config::get_tab_width() const {
 void Config::set_api_base(const std::string& val) {
     std::lock_guard<std::mutex> lock(mutex);
     api_base = val;
+}
+
+void Config::set_auth_token(const std::string& val) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auth_token = val;
 }
 
 void Config::set_http_proxy(const std::string& val) {

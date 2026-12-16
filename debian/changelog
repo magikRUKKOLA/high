@@ -1,0 +1,10 @@
+high (1.0.0-1) unstable; urgency=medium
+
+  * Initial release
+  * Terminal-based LLM chat interface with low-latency streaming
+  * Features zero-latency streaming with preview mode
+  * Smart syntax highlighting via highlight utility
+  * Conversation management with JSON storage
+  * Interactive TUI for browsing history
+
+ -- magikRUKKOLA <magikRUKKOLA@proton.me>  Wed, 16 Dec 2026 00:00:00 +0000

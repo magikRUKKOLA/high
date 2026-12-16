@@ -10,7 +10,6 @@ static Loader* g_loader = nullptr;
 
 void set_loader_instance(Loader* loader) {
     g_loader = loader;
-    set_common_loader(loader);
 }
 
 FormatContext::FormatContext() {
@@ -31,7 +30,76 @@ static std::string debug_ansi(const std::string& s) {
     }
     return result;
 }
+// Every content write goes through here so we always know whether the cursor
+// is at the start of a line - see FormatContext::at_line_start. Trailing SGR
+// sequences follow the newline, so they are skipped when looking back.
+static void emit(FormatContext& ctx, const std::string& text) {
+    if (!text.empty()) {
+        size_t i = text.size();
+        while (i > 0 && text[i - 1] == 'm') {
+            size_t esc = text.rfind('\x1b', i - 1);
+            if (esc == std::string::npos) break;
+            bool csi = true;
+            for (size_t k = esc + 1; k < i - 1; ++k)
+                if (!(text[k] == '[' || text[k] == ';' ||
+                      (text[k] >= '0' && text[k] <= '9'))) { csi = false; break; }
+            if (!csi) break;
+            i = esc;
+        }
+        // A chunk of nothing but escapes changes nothing.
+        if (i > 0) ctx.at_line_start = (text[i - 1] == '\n');
+    }
+    std::cout << text << std::flush;
+}
 
+
+// Emit the closing fence at its original indent and hand control back to
+// whatever encloses it: the parent code block if there is one, otherwise
+// markdown. Shared by the CLOSE_FENCE case below and the force-close sweep
+// in process_format_buffer's final flush.
+static void emit_close_fence(FormatContext& ctx, size_t fence_indent,
+                             bool md_enabled, const std::string& theme) {
+    if (ctx.highlighter.is_active()) {
+        Logger::debug("[OF] >>> ENDING code highlighter");
+        std::string remaining = ctx.highlighter.end();
+        while (!remaining.empty() && (remaining.back() == '\n' || remaining.back() == '\r'))
+            remaining.pop_back();
+        if (!remaining.empty()) {
+            Logger::debug("[OF] Highlighter end returned %zu bytes", remaining.size());
+            emit(ctx, remaining);
+        }
+    }
+
+    // Print the closing fence on a fresh line (where the ghost text was).
+    // Do NOT move up a line with \033[1F - that would leave the ghost text
+    // intact on the line below and print the fence on the code line above.
+    if (!ctx.at_line_start) std::cout << "\n";
+    std::cout << "\033[" << fence_indent + 1 << "G";
+    std::cout << "\033[0m```\n" << std::flush;
+    ctx.at_line_start = true;
+
+    if (!ctx.code_block_stack.empty()) {
+        // Return to enclosing codeblock
+        ctx.code_lang = ctx.code_block_stack.back();
+        ctx.code_block_stack.pop_back();
+        Logger::debug("[OF] >>> RESTARTING enclosing codeblock: lang='%s'", ctx.code_lang.c_str());
+
+        if (!ctx.code_lang.empty() && CodeBlockParser::is_language_supported(ctx.code_lang)) {
+            ctx.highlighter.set_simple_mode(false);
+            ctx.highlighter.start(ctx.code_lang, theme);
+        } else {
+            Logger::debug("[OF] Parent block raw/unsupported, leaving highlighter inactive");
+        }
+    } else {
+        // Return to markdown mode
+        ctx.code_lang.clear();
+        if (md_enabled) {
+            Logger::debug("[OF] >>> Restarting md_highlighter");
+            ctx.md_highlighter.set_simple_mode(true);
+            ctx.md_highlighter.start("", theme);
+        }
+    }
+}
 static void clear_ghost_text(FormatContext& ctx) {
     if (!ctx.ghost_active) {
         Logger::debug("[GHOST] clear_ghost_text: not active, skipping");
@@ -39,7 +107,7 @@ static void clear_ghost_text(FormatContext& ctx) {
     }
 
     Logger::debug("[GHOST] >>> CLEARING ghost text: lines=%zu, length=%zu", 
-                  ctx.ghost_lines, ctx.ghost_length);
+                  ctx.ghost_lines);
 
     if (ctx.ghost_lines > 1) {
         Logger::debug("[GHOST] >>> Moving cursor up %zu lines: \\033[%zuF", 
@@ -51,13 +119,14 @@ static void clear_ghost_text(FormatContext& ctx) {
     }
 
     std::cout << std::flush;
+    // We are back at the start of the line the ghost began on, ready to be
+    // overwritten - so a following fence must not push in an extra newline.
+    ctx.at_line_start = true;
     Logger::debug("[GHOST] Ghost text cleared");
 
     ctx.ghost_active = false;
     ctx.ghost_lines = 0;
-    ctx.ghost_length = 0;
     ctx.last_rendered_length = 0;
-    ctx.ghost_text_length = 0;
 }
 
 static void show_ghost_text(const std::string& text, FormatContext& ctx) {
@@ -74,6 +143,17 @@ static void show_ghost_text(const std::string& text, FormatContext& ctx) {
     size_t lines_needed = (text_width + term_width - 1) / term_width;
     if (lines_needed == 0) lines_needed = 1;
 
+    // A ghost taller than the screen cannot be redrawn in place: clearing it
+    // means stepping back over its rows, and once a block that tall has
+    // scrolled off those moves no longer land on its first row. Skip the
+    // inline replace for such lines; the content is drawn when its newline
+    // arrives.
+    if (!ghost_fits_on_screen(text)) {
+        Logger::debug("[GHOST] Ghost taller than the screen - skipping inline replace");
+        clear_ghost_text(ctx);   // no-op unless something is still shown
+        return;
+    }
+
     if (ctx.ghost_active) {
         Logger::debug("[GHOST] Clearing existing ghost before showing new");
         clear_ghost_text(ctx);
@@ -81,13 +161,11 @@ static void show_ghost_text(const std::string& text, FormatContext& ctx) {
 
     Logger::debug("[GHOST] >>> SHOWING ghost: %zu bytes, %zu lines", text.size(), lines_needed);
     Logger::debug("[GHOST] Ghost content: '%s'", debug_ansi(text).c_str());
-    std::cout << text << std::flush;
+    emit(ctx, text);
 
     ctx.ghost_active = true;
     ctx.ghost_lines = lines_needed;
     ctx.last_term_width = term_width;
-    ctx.ghost_length = text_width % term_width;
-    ctx.ghost_text_length = text_width;
 }
 
 void process_format_buffer(const std::string& input,
@@ -160,7 +238,7 @@ void process_format_buffer(const std::string& input,
                                  remaining.size(), debug_ansi(remaining).c_str());
                     if (!remaining.empty()) {
                         Logger::debug("[OF] >>> OUTPUTTING md_highlighter remaining");
-                        std::cout << remaining << std::flush;
+                        emit(ctx, remaining);
                     }
                 }
                 
@@ -173,9 +251,8 @@ void process_format_buffer(const std::string& input,
                     Logger::debug("[OF] Remaining output: '%s'", debug_ansi(remaining.substr(0, std::min(remaining.size(), (size_t)50))).c_str());
                     if (!remaining.empty()) {
                         Logger::debug("[OF] >>> OUTPUTTING remaining highlighted text");
-                        std::cout << remaining << std::flush;
+                        emit(ctx, remaining);
                     }
-                    //ctx.code_block_stack.push_back(ctx.code_lang);
                 }
                 
                 if (ctx.last_rendered_length > 0) {
@@ -186,7 +263,7 @@ void process_format_buffer(const std::string& input,
                 
                 if (md_enabled && !ctx.md_buffer.empty()) {
                     Logger::debug("[OF] >>> FLUSHING md_buffer: %zu bytes", ctx.md_buffer.size());
-                    std::cout << ctx.md_buffer << std::flush;
+                    emit(ctx, ctx.md_buffer);
                     ctx.md_buffer.clear();
                 }
                 
@@ -201,7 +278,7 @@ void process_format_buffer(const std::string& input,
                 // Respect fence_indent so indented code blocks align and overwrite ghost text fully
                 std::string fence_line = std::string(ctx.cb_state.fence_indent, ' ') + "```" + ctx.code_lang + "\n";
                 Logger::debug("[OF] >>> OUTPUTTING fence: '%s'", debug_ansi(fence_line).c_str());
-                std::cout << fence_line << std::flush;
+                emit(ctx, fence_line);
                 
                 ctx.highlighter.set_simple_mode(false);
                 if (!ctx.code_lang.empty() && CodeBlockParser::is_language_supported(ctx.code_lang)) {
@@ -212,7 +289,6 @@ void process_format_buffer(const std::string& input,
                     Logger::debug("[OF] Raw code block (no lang or unsupported): lang='%s'", 
                                  ctx.code_lang.c_str());
                 }
-                ctx.is_first_chunk = true;
                 ctx.parse_buffer.erase(0, result.advance_by);
                 made_progress = true;
                 break;
@@ -240,11 +316,11 @@ void process_format_buffer(const std::string& input,
                         Logger::debug("[OF] Highlighted output: '%s'", debug_ansi(processed.substr(0, std::min(processed.size(), (size_t)50))).c_str());
                         if (!processed.empty()) {
                             Logger::debug("[OF] >>> OUTPUTTING highlighted text (%zu bytes)", processed.size());
-                            std::cout << processed << std::flush;
+                            emit(ctx, processed);
                         }
                     } else {
                         Logger::debug("[OF] >>> RAW code block output: %zu bytes", result.content.size());
-                        std::cout << result.content << std::flush;
+                        emit(ctx, result.content);
                     }
                 } else {
                     if (md_enabled) {
@@ -258,7 +334,7 @@ void process_format_buffer(const std::string& input,
                         Logger::debug("[OF] <<< md_highlighter returned %zu bytes", processed.size());
                         if (!processed.empty()) {
                             Logger::debug("[OF] >>> OUTPUTTING md_highlighted text");
-                            std::cout << processed << std::flush;
+                            emit(ctx, processed);
                             size_t rendered_width = calculate_display_width_no_ansi(processed);
                             Logger::debug("[OF] rendered_width=%zu, term_width=%zu", 
                                          rendered_width, get_terminal_width());
@@ -268,7 +344,7 @@ void process_format_buffer(const std::string& input,
                         Logger::debug("[OF] last_rendered_length updated to %zu", ctx.last_rendered_length);
                     } else {
                         Logger::debug("[OF] >>> Raw output (md disabled): %zu bytes", result.content.size());
-                        std::cout << result.content << std::flush;
+                        emit(ctx, result.content);
                         ctx.last_rendered_length = calculate_display_width_no_ansi(result.content);
                     }
                 }
@@ -287,51 +363,7 @@ void process_format_buffer(const std::string& input,
                     ctx.last_rendered_length = 0;
                 }
                 
-                if (ctx.highlighter.is_active()) {
-                    Logger::debug("[OF] >>> ENDING code highlighter");
-                    std::string remaining = ctx.highlighter.end();
-                    while (!remaining.empty() && (remaining.back() == '\n' || remaining.back() == '\r'))
-                        remaining.pop_back();
-                    Logger::debug("[OF] Highlighter end returned %zu bytes", remaining.size());
-                    Logger::debug("[OF] Remaining output: '%s'", debug_ansi(remaining.substr(0, std::min(remaining.size(), (size_t)50))).c_str());
-                    if (!remaining.empty()) {
-                        Logger::debug("[OF] >>> OUTPUTTING remaining highlighted text");
-                        std::cout << remaining << std::flush;
-                    }
-                }
-                
-                // Print the closing fence on the current line (where the ghost text was).
-                // Do NOT move up a line with \033[1F — that would leave the ghost text intact
-                // on the line below and print the fence on the code line above.
-                Logger::debug("[OF] >>> OUTPUTTING fence close");
-                std::cout << "\033[" << result.fence_indent + 1 << "G";  // Move to saved indent column
-                std::cout << "\033[0m```\n" << std::flush;
-                
-                if (!ctx.code_block_stack.empty()) {
-                    // Return to enclosing codeblock
-                    ctx.code_lang = ctx.code_block_stack.back();
-                    ctx.code_block_stack.pop_back();
-                    Logger::debug("[OF] >>> RESTARTING enclosing codeblock: lang='%s'", ctx.code_lang.c_str());
-
-                    // Only restart forked highlighter if parent is supported
-                    if (!ctx.code_lang.empty() && CodeBlockParser::is_language_supported(ctx.code_lang)) {
-                        ctx.highlighter.set_simple_mode(false);
-                        ctx.highlighter.start(ctx.code_lang, theme);
-                    } else {
-                        Logger::debug("[OF] Parent block raw/unsupported, leaving highlighter inactive");
-                    }
-                    ctx.is_first_chunk = true;
-                } else {
-                    // Return to markdown mode
-                    ctx.code_lang.clear();
-                    ctx.is_first_chunk = false;
-
-                    if (md_enabled) {
-                        Logger::debug("[OF] >>> Restarting md_highlighter");
-                        ctx.md_highlighter.set_simple_mode(true);
-                        ctx.md_highlighter.start("", theme);
-                    }
-                }
+                emit_close_fence(ctx, result.fence_indent, md_enabled, theme);
 
                 ctx.parse_buffer.erase(0, result.advance_by);
                 made_progress = true;
@@ -364,20 +396,20 @@ void process_format_buffer(const std::string& input,
                     Logger::debug("[OF] Highlighter returned %zu bytes", processed.size());
                     if (!processed.empty()) {
                         Logger::debug("[OF] >>> OUTPUTTING remaining highlighted");
-                        std::cout << processed << std::flush;
+                        emit(ctx, processed);
                     }
                 } else {
                     Logger::debug("[OF] >>> OUTPUTTING remaining raw");
-                    std::cout << ctx.parse_buffer << std::flush;
+                    emit(ctx, ctx.parse_buffer);
                 }
             } else {
                 if (md_enabled && ctx.md_highlighter.is_active()) {
                     std::string processed = ctx.md_highlighter.feed(ctx.parse_buffer);
                     Logger::debug("[OF] >>> OUTPUTTING remaining md_highlighted");
-                    std::cout << processed << std::flush;
+                    emit(ctx, processed);
                 } else {
                     Logger::debug("[OF] >>> OUTPUTTING remaining raw");
-                    std::cout << ctx.parse_buffer << std::flush;
+                    emit(ctx, ctx.parse_buffer);
                 }
             }
             ctx.parse_buffer.clear();
@@ -386,33 +418,13 @@ void process_format_buffer(const std::string& input,
         // Force-close any remaining nested codeblocks
         while (ctx.cb_state.type == CodeBlockParser::State::IN_BLOCK || ctx.cb_state.depth > 0) {
             Logger::debug("[OF] >>> FORCE CLOSING unclosed codeblock (depth=%zu)", ctx.cb_state.depth);
-            if (ctx.highlighter.is_active()) {
-                std::string remaining = ctx.highlighter.end();
-                Logger::debug("[OF] Highlighter end returned %zu bytes", remaining.size());
-                if (!remaining.empty()) {
-                    Logger::debug("[OF] >>> OUTPUTTING highlighter remaining");
-                    std::cout << remaining << std::flush;
-                }
-            }
-            // Position cursor to saved indent before printing emergency close fence
-            std::cout << "\033[" << ctx.cb_state.fence_indent + 1 << "G";
-            std::cout << "\033[0m```\n" << std::flush;
-            
+            emit_close_fence(ctx, ctx.cb_state.fence_indent, md_enabled, theme);
+
             if (ctx.cb_state.depth > 1) {
                 ctx.cb_state.depth--;
                 if (!ctx.cb_state.indent_stack.empty()) {
                     ctx.cb_state.indent_stack.pop_back();
                     ctx.cb_state.fence_indent = ctx.cb_state.indent_stack.empty() ? 0 : ctx.cb_state.indent_stack.back();
-                }
-                if (!ctx.code_block_stack.empty()) {
-                    ctx.code_lang = ctx.code_block_stack.back();
-                    ctx.code_block_stack.pop_back();
-                    ctx.highlighter.set_simple_mode(false);
-                    // Same conditional restart
-                    if (!ctx.code_lang.empty() && CodeBlockParser::is_language_supported(ctx.code_lang)) {
-                        ctx.highlighter.set_simple_mode(false);
-                        ctx.highlighter.start(ctx.code_lang, theme);
-                    }
                 }
             } else {
                 ctx.cb_state.type = CodeBlockParser::State::NONE;
@@ -430,7 +442,7 @@ void process_format_buffer(const std::string& input,
             if (!remaining.empty()) {
                 Logger::debug("[OF] md_highlighter.end() returned %zu bytes", remaining.size());
                 Logger::debug("[OF] >>> OUTPUTTING md_highlighter remaining");
-                std::cout << remaining << std::flush;
+                emit(ctx, remaining);
             }
         }
     }

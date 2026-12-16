@@ -7,11 +7,14 @@
 #include "arg_parser.hpp"
 #include "clipboard.hpp"
 #include "ui_manager.hpp"
+#include "mitm_proxy.hpp"
+#include "router_watch.hpp"
 #include "chat_controller.hpp"
 #include "output_formatter.hpp"
 #include "codeblock_parser.hpp"
 #include "version.hpp"
 #include "common.hpp"
+#include "terminal_guard.hpp"
 #include <curl/curl.h>
 #include <csignal>
 #include <iostream>
@@ -38,6 +41,11 @@ static std::string read_stdin() {
 static void handle_signal(int sig) {
     if (sig == SIGINT) { g_interrupted.store(true); g_running.store(false); }
     else if (sig == SIGTERM) { g_terminate.store(true); g_running.store(false); }
+
+    // Wake the proxy's blocked workers: they sit in poll() with no timeout,
+    // so without this a Ctrl+C would not be noticed until the next packet.
+    // notify_shutdown() is async-signal-safe (one write to a self-pipe).
+    MitmProxy::notify_shutdown();
 }
 
 static void ensure_languages_loaded() {
@@ -79,6 +87,13 @@ static std::string find_last_conversation_title() {
     return last_title;
 }
 
+// Print one message of a conversation (defined below display_conversation,
+// which uses it for every history entry).
+static void print_conversation_message(const std::string& role_in,
+                                       const std::string& content_in,
+                                       const Args& args, bool format_output,
+                                       bool simulate_streaming);
+
 static int display_conversation(const std::string& title, const ConversationHistory& messages, 
                                 const std::string& model, const Args& args, bool interactive_mode) {
     if (messages.empty()) {
@@ -97,61 +112,46 @@ static int display_conversation(const std::string& title, const ConversationHist
     TerminalColorGuard color_guard;
     CursorGuard cursor_guard;
     
-    std::cout << "=== " << title;
-    if (!model.empty()) std::cout << " (Model: " << model << ")";
+    // Titles come from the conversation (a prompt, or model output): an
+    // escape sequence in one would repaint the terminal.
+    std::cout << "=== " << sanitize_for_terminal(title);
+    if (!model.empty())
+        std::cout << " (Model: " << sanitize_for_terminal(model) << ")";
     std::cout << " ===\n";
 
     Loader::get_instance();
 
     for (const auto& msg : messages) {
         if (g_interrupted.load()) break;
-        
-        std::string role = (msg.role == "user") ? "You" : 
-                           (msg.role == "assistant") ? "Assistant" : "System";
-        std::cout << "\n" << role << ":\n";
-        
-        std::string content = msg.content;
-        if (args.remove_think_tags && msg.role == "assistant") {
+        print_conversation_message(msg.role, msg.content, args,
+                                   format_output, simulate_streaming);
+    }
+    std::cout << "\n";
+
+    if (interactive_mode) {
+        Clipboard::set_content(title);
+    }
+
+    return 0;
+}
+
+// Print one message of a conversation.
+static void print_conversation_message(const std::string& role_in,
+                                       const std::string& content_in,
+                                       const Args& args, bool format_output,
+                                       bool simulate_streaming) {
+        // Same shape MITM mode prints messages in, so a conversation read
+        // back from history looks like one watched live.
+        std::cout << "\n[" << role_in << "] ";
+
+        // Stored messages are whatever the client and the model produced: an
+        // escape sequence in one would repaint the terminal when replayed.
+        std::string content = sanitize_for_terminal(content_in);
+        if (args.remove_think_tags && role_in == "assistant") {
             content = remove_think_tags(content);
         }
-        
+
         if (format_output) {
-
-            // Ensure every '</th'+'ink>' is followed by a newline so that a codeblock
-            // fence appearing right after it starts on a fresh line.
-            const char THINK_OPEN_ARR[]  = {'<', 't', 'h', 'i', 'n', 'k', '>', '\0'};
-            const char THINK_CLOSE_ARR[] = {'<', '/', 't', 'h', 'i', 'n', 'k', '>', '\0'};
-            
-            const std::string THINK_OPEN(THINK_OPEN_ARR);
-            const std::string THINK_CLOSE(THINK_CLOSE_ARR);
-            
-            bool in_think_block = false;
-            size_t pos = 0;
-            while (pos < content.size()) {
-                if (!in_think_block) {
-                    size_t open_pos = content.find(THINK_OPEN, pos);
-                    if (open_pos == std::string::npos) break;
-                    // Only recognise an opening tag if it starts a new line
-                    if (open_pos > 0 && content[open_pos - 1] != '\n') {
-                        pos = open_pos + THINK_OPEN.size();
-                        continue;
-                    }
-                    in_think_block = true;
-                    pos = open_pos + THINK_OPEN.size();
-                } else {
-                    size_t close_pos = content.find(THINK_CLOSE, pos);
-                    if (close_pos == std::string::npos) break;
-                    size_t after_close = close_pos + THINK_CLOSE.size();
-                    if (after_close >= content.size() || content[after_close] != '\n') {
-                        content.insert(after_close, "\n");
-                        pos = after_close + 1;
-                    } else {
-                        pos = after_close;
-                    }
-                    in_think_block = false;
-                }
-            }
-
             FormatContext ctx;
             if (simulate_streaming && !content.empty()) {
                 for (size_t i = 0; i < content.size(); i += args.stream_chunk_size) {
@@ -169,13 +169,62 @@ static int display_conversation(const std::string& title, const ConversationHist
             std::cout << expand_tabs(content);
             if (!content.empty() && content.back() != '\n') std::cout << "\n";
         }
+}
+
+// Replay a conversation without holding all of it in memory: messages are
+// printed as they come off disk and dropped immediately afterwards.
+static int display_conversation_streamed(const std::string& title,
+                                         const Args& args) {
+    bool raw_json = args.force_raw_json;
+    bool format_output =
+        !args.no_format && !raw_json &&
+        Config::instance().format_markdown_enabled();
+    bool simulate_streaming = Config::instance().preview_enabled();
+
+    if (format_output || simulate_streaming) ensure_languages_loaded();
+
+    TerminalColorGuard color_guard;
+    CursorGuard cursor_guard;
+
+    std::string model;
+    bool header_done = false;
+    auto print_header = [&]() {
+        std::cout << "=== " << sanitize_for_terminal(title);
+        if (!model.empty())
+            std::cout << " (Model: " << sanitize_for_terminal(model) << ")";
+        std::cout << " ===\n";
+    };
+
+    Loader::get_instance();
+
+    bool any = false;
+    ConversationManager::stream_conversation(
+        title,
+        [&](const std::string& role, const std::string& content) {
+            if (!header_done) {
+                print_header();
+                header_done = true;
+            }
+            print_conversation_message(role, content, args, format_output,
+                                       simulate_streaming);
+            any = true;
+            return !g_interrupted.load();
+        },
+        &model);
+
+    if (!any) {
+        Logger::error("Conversation '%s' not found or empty", title.c_str());
+        return 1;
     }
+
     std::cout << "\n";
-    
-    if (interactive_mode) {
-        Clipboard::set_content(title);
-    }
-    
+
+    // Fill in the token count for later - the lister shows it. Done last, and
+    // only on a terminal: piping `high -s` into something must not wait on a
+    // server that may be unreachable.
+    if (isatty(STDOUT_FILENO))
+        ConversationManager::ensure_token_count(title);
+
     return 0;
 }
 
@@ -213,44 +262,19 @@ static int run_list_mode(const Args& args) {
     if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
         args.prompt.empty() && !args.no_format && !raw_json) {
 
-        size_t current_page = 0;
-        std::string selected;
+        // The interactive lister owns pagination and search itself, so it
+        // gets the cheap full title index rather than a single page.
+        auto titles = ConversationManager::list_all_titles();
 
-        while (true) {
-            auto page_result = ConversationManager::list_conversations_page(
-                current_page, page_size);
+        std::string selected =
+            UIManager::select_conversation_interactive(titles);
 
-            if (page_result.conversations.empty() && current_page > 0) {
-                if (current_page == 0) break;
-                current_page--;
-                continue;
-            }
-
-            bool page_changed = false;
-            size_t new_page = current_page;
-
-            selected = UIManager::select_conversation_interactive(
-                page_result.conversations,
-                page_result.total_count,
-                current_page,
-                page_size,
-                page_changed,
-                new_page);
-
-            if (page_changed) {
-                current_page = new_page;
-                continue;
-            }
-
-            if (!selected.empty()) {
-                std::string conv_model;
-                const auto messages = ConversationManager::load_conversation(
-                    selected, conv_model);
-                return display_conversation(selected, messages, conv_model,
-                                           args, true);
-            }
-
-            break;
+        if (!selected.empty()) {
+            std::string conv_model;
+            const auto messages = ConversationManager::load_conversation(
+                selected, conv_model);
+            return display_conversation(selected, messages, conv_model,
+                                       args, true);
         }
         return 0;
     }
@@ -269,11 +293,11 @@ static int run_list_mode(const Args& args) {
 
                 auto time_t = std::chrono::system_clock::to_time_t(
                     info.timestamp);
-                std::cout << info.title << " ("
+                std::cout << sanitize_for_terminal(info.title) << " ("
                           << std::put_time(std::localtime(&time_t),
                                           "%Y-%m-%d %H:%M") << ")";
                 if (!info.model.empty())
-                    std::cout << " [" << info.model << "]";
+                    std::cout << " [" << sanitize_for_terminal(info.model) << "]";
                 if (info.interrupted)
                     std::cout << " [Interrupted]";
                 std::cout << "\n";
@@ -299,6 +323,15 @@ static int run_show_mode(const Args& args, const std::string& target_title) {
         return 1; 
     }
 
+    // A title becomes part of a path; reject anything that could escape the
+    // conversations directory (see ConversationManager's is_safe_title).
+    if (target_title.find('/') != std::string::npos ||
+        target_title.find('\\') != std::string::npos ||
+        target_title == "." || target_title == "..") {
+        Logger::error("Invalid conversation name: %s", target_title.c_str());
+        return 1;
+    }
+
     if (args.force_raw_json) {
         std::string filename = Config::instance().get_config_dir() + "/conversations/" + target_title + ".json";
         std::ifstream file(filename);
@@ -310,9 +343,11 @@ static int run_show_mode(const Args& args, const std::string& target_title) {
         return 0;
     }
 
-    std::string conv_model;
-    const auto messages = ConversationManager::load_conversation(target_title, conv_model);
-    return display_conversation(target_title, messages, conv_model, args, false);
+    // Streamed rather than materialised: each message is printed and
+    // released before the next one is read, so a huge conversation costs
+    // O(one message) instead of two full copies.
+    EchoGuard no_echo;   // typed keys must not land inside the replay
+    return display_conversation_streamed(target_title, args);
 }
 
 static std::string read_model_selection_interactive(const std::vector<std::string>& models) {
@@ -364,7 +399,8 @@ static std::string read_model_selection_interactive(const std::vector<std::strin
                     break;
                 } else if (ch == '\033') {
                     char seq[2];
-                    read(tty_fd, seq, 2);
+                    ssize_t nseq = read(tty_fd, seq, 2);   // consume the rest
+                    (void)nseq;
                     tcsetattr(tty_fd, TCSANOW, &orig_tio);
                     close(tty_fd);
                     return "";
@@ -378,8 +414,11 @@ static std::string read_model_selection_interactive(const std::vector<std::strin
         }
     }
 
-    write(tty_fd, "\n", 1);
     tcsetattr(tty_fd, TCSANOW, &orig_tio);
+    // Echo the newline *before* closing: writing to a closed fd is undefined
+    // (it can hit whatever descriptor was handed out next).
+    ssize_t nl = write(tty_fd, "\n", 1);
+    (void)nl;
     close(tty_fd);
 
     if (buf_idx == 0) return "";
@@ -423,14 +462,32 @@ static int run_chat_mode(Args& args) {
                 }
             }
             
-            // Always output conversation ID to stderr
-            std::cerr << "[Conversation: " << target_title << "]\n";
+            // A history ending on a user turn means the previous question
+            // was never answered. Appending would leave two user turns back
+            // to back, so ask - and drop that message when asked to.
+            if (!initial_history.empty() &&
+                initial_history.back().role == "user") {
+                auto choice = UIManager::confirm_continue(
+                    initial_history.back().content);
+                if (choice == UIManager::ContinueChoice::Abort) {
+                    Logger::error("Aborted: last message in '%s' is unanswered",
+                                  target_title.c_str());
+                    return 1;
+                }
+                if (choice == UIManager::ContinueChoice::Overwrite)
+                    initial_history.pop_back();
+            }
+
+            // FIX: Always output conversation ID to stderr
+            std::cerr << "[Conversation: " << sanitize_for_terminal(target_title)
+                  << "]\n";
         }
     }
 
-    // Allow continue without input - use else if to prevent double-check
+    // FIX: Allow continue without input - use else if to prevent double-check
     if (!target_title.empty() && input.empty()) {
-        std::cerr << "[Continuing conversation: " << target_title << "]\n";
+        std::cerr << "[Continuing conversation: "
+                  << sanitize_for_terminal(target_title) << "]\n";
         Clipboard::set_content(target_title);
         // Fall through to allow empty prompt - model will respond to history
     } else if (input.empty()) { 
@@ -493,14 +550,13 @@ int main(int argc, char* argv[]) {
     std::setlocale(LC_ALL, "");
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
-    signal(SIGPIPE, SIG_IGN);  // FIX: Prevent crash when highlight binary is missing
     Config::instance().load_from_env();
 
     Args args = ArgParser::parse(argc, argv);
 
-    if (args.debug_logging || Config::instance().is_verbose()) {
+    if (args.debug_logging) {
         Logger::init(LogLevel::DEBUG);
-    } else {
+    } else if (!Config::instance().is_verbose()) {
         Logger::init(LogLevel::WARN);
     }
 
@@ -532,6 +588,57 @@ int main(int argc, char* argv[]) {
 
     Loader::get_instance();
 
+    // Router monitor: talk to an llm.lua router instead of a model.
+    if (args.watch_router || args.status_once) {
+        RouterWatch::Options opts;
+        opts.url = args.router_url.empty() ? "http://127.0.0.1:8042" : args.router_url;
+        opts.once = args.status_once;
+        opts.session = args.watch_session;
+        // Same formatting rules as the rest of high: -F/--no-format and
+        // --preview are honoured by StreamDisplay.
+        opts.format = !args.no_format && Config::instance().format_markdown_enabled();
+        const int rc = RouterWatch::run(opts);
+        Logger::shutdown();
+        curl_global_cleanup();
+        return rc;
+    }
+
+    // Transparent proxy mode: everything is forwarded and displayed, so
+    // there is no chat of our own to run.
+    if (args.mitm) {
+        MitmProxy::Options opts;
+
+        std::string host;
+        int port = 0;
+        if (!args.mitm_upstream.empty()) {
+            if (!MitmProxy::parse_endpoint(args.mitm_upstream, host, port)) {
+                Logger::error("Invalid --upstream value: %s",
+                              args.mitm_upstream.c_str());
+                return 1;
+            }
+            opts.upstream_host = host;
+            opts.upstream_port = port;
+        }
+
+        if (!args.mitm_listen.empty()) {
+            std::string listen_host;
+            int listen_port = 0;
+            if (!MitmProxy::parse_endpoint(args.mitm_listen, listen_host,
+                                          listen_port)) {
+                Logger::error("Invalid --listen value: %s",
+                              args.mitm_listen.c_str());
+                return 1;
+            }
+            opts.listen_host = listen_host;
+            opts.listen_port = listen_port;
+        }
+
+        int rc = MitmProxy::run(opts);
+        Logger::shutdown();
+        curl_global_cleanup();
+        return rc;
+    }
+
     int ret = 0;
     if (args.list_models) {
         const auto models = APIClient::fetch_models();
@@ -543,6 +650,32 @@ int main(int argc, char* argv[]) {
         }
     } else if (args.list_conversations) {
         ret = run_list_mode(args);
+    } else if (args.count_tokens) {
+        // Count instead of showing: the number goes to stdout on its own so
+        // it can be piped. The subject is whatever -s/-S named, or stdin.
+        std::string title = args.show_title;
+        if (title.empty() && args.show_last)
+            title = find_last_conversation_title();
+
+        long long tokens = -1;
+        if (!title.empty()) {
+            // Cached in the search index, so the lister shows it too.
+            tokens = ConversationManager::ensure_token_count(title);
+        } else {
+            std::string text = read_stdin();
+            if (text.empty()) {
+                Logger::error("Nothing to count: no conversation and no input");
+                return 1;
+            }
+            tokens = APIClient::count_tokens(text);
+        }
+
+        if (tokens < 0) {
+            Logger::error("Could not count tokens "
+                          "(does the server implement /tokenize?)");
+            return 1;
+        }
+        std::cout << tokens << "\n";
     } else if (!args.show_title.empty() || args.show_last) {
         std::string title = args.show_title;
         

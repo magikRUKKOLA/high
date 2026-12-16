@@ -6,7 +6,6 @@
 #include <cstring>
 #include <cwchar>
 #include <clocale>
-#include <mutex>
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
@@ -86,21 +85,6 @@
  * =============================================================================
  */
 
-static Loader* g_common_loader = nullptr;
-static std::mutex g_loader_mutex;
-
-void set_common_loader(Loader* loader) {
-    std::lock_guard<std::mutex> lock(g_loader_mutex);
-    g_common_loader = loader;
-}
-
-Loader* get_common_loader() {
-    std::lock_guard<std::mutex> lock(g_loader_mutex);
-    return g_common_loader;
-}
-
-const char* GHOST_SPINNERS[] = {"⠋", "⠛", "⠙", "⠹", "⢸", "⣰", "⣤", "⣆", "⣇", "⡇"};
-const size_t GHOST_SPINNER_COUNT = 10;
 
 /*
  * =============================================================================
@@ -623,6 +607,17 @@ size_t get_terminal_width() {
     return cols ? std::max(atoi(cols), 80) : 80;
 }
 
+// See the declaration in common.hpp: a block taller than the screen cannot
+// be stepped back over with relative cursor moves.
+bool ghost_fits_on_screen(const std::string& text) {
+    size_t term_width = get_terminal_width();
+    if (term_width == 0) return false;
+    size_t rows = (calculate_display_width_no_ansi(text) + term_width - 1) / term_width;
+    if (rows == 0) rows = 1;
+    size_t term_height = get_terminal_height();
+    return !(term_height > 0 && rows >= term_height);
+}
+
 size_t get_terminal_height() {
     struct winsize w;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_row > 0) {
@@ -698,6 +693,20 @@ std::string strip_ansi_codes(const std::string& text) {
  * Used for: Conversation list display, truncating long titles.
  * =============================================================================
  */
+std::string sanitize_for_terminal(const std::string& s) {
+    const std::string no_ansi = strip_ansi_codes(s);
+    std::string out;
+    out.reserve(no_ansi.size());
+    for (unsigned char ch : no_ansi) {
+        if (ch == '\n' || ch == '\t') {
+            out.push_back(static_cast<char>(ch));
+        } else if (ch >= 0x20 && ch != 0x7f) {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
 std::string trim_to_width(const std::string& text, size_t max_width) {
     if (text.empty() || max_width == 0) return "";
     if (max_width < 3) return std::string(max_width, '.');
@@ -825,64 +834,30 @@ std::string strip_leading_ansi_reset_newline(const std::string& s) {
  *   "hello" returns false
  * 
  * Used to determine if we need to add a newline after highlighted output.
- * 
- * Implementation: Works backwards through string, skipping ANSI sequences
- * until finding a non-ANSI character or newline.
+ *
+ * Implementation: walks forward, skipping ANSI sequences, and remembers
+ * whether the last visible character was a newline. The earlier backward
+ * scan could spin forever on an ESC that starts no valid sequence - which
+ * is exactly what a highlighter killed mid-write leaves at the end of its
+ * output.
  * =============================================================================
  */
 bool ends_with_newline_ignore_ansi(const std::string& s) {
     if (s.empty()) return false;
-    size_t i = s.length();
-    while (i > 0) {
-        char c = s[i - 1];
-        if (c == '\n') return true;
-        if (c == '\x1b') {
-            // Try to skip back over an ANSI sequence
-            size_t seq_start = i - 1;
-            size_t check = 0;
-            if (seq_start > 0) {
-                // Look for the start of this sequence
-                check = seq_start;
-                while (check > 0) {
-                    check--;
-                    if (s[check] == '\x1b') {
-                        // Found start, skip this whole sequence
-                        size_t skip = skip_ansi_sequence(s, check);
-                        if (skip > 0 && check + skip == i) {
-                            i = check;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (check == 0 && s[0] == '\x1b') {
-                // Reached start of string with ANSI
-                i = 0;
-                break;
-            }
-            continue;
-        }
-        if (c == 'm') {
-            // Could be end of SGR sequence, try to skip back
-            size_t seq_start = i - 1;
-            while (seq_start > 0) {
-                char ic = s[seq_start - 1];
-                if (static_cast<unsigned char>(ic) >= 0x20 && static_cast<unsigned char>(ic) <= 0x2F) seq_start--;
-                else break;
-            }
-            while (seq_start > 0) {
-                char pc = s[seq_start - 1];
-                if (static_cast<unsigned char>(pc) >= 0x30 && static_cast<unsigned char>(pc) <= 0x3F) seq_start--;
-                else break;
-            }
-            if (seq_start > 0 && s[seq_start - 1] == '[' && seq_start > 1 && s[seq_start - 2] == '\x1b') {
-                i = seq_start - 2;
+
+    bool last_visible_is_newline = false;
+    for (size_t i = 0; i < s.size(); ) {
+        if (s[i] == '\x1b') {
+            size_t skip = skip_ansi_sequence(s, i);
+            if (skip > 0) {
+                i += skip;
                 continue;
             }
         }
-        break;
+        last_visible_is_newline = (s[i] == '\n');
+        i++;
     }
-    return false;
+    return last_visible_is_newline;
 }
 
 // Check if string contains newline

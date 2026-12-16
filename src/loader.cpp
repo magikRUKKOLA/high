@@ -1,4 +1,5 @@
 #include "loader.hpp"
+#include "terminal_guard.hpp"
 #include "output_formatter.hpp"
 #include "syntax_highlighter.hpp"
 #include <iostream>
@@ -65,13 +66,17 @@ void Loader::start() {
     if (running.load(std::memory_order_relaxed)) return;
     
     running.store(true, std::memory_order_release);
-    
+
+    // Typed characters would otherwise be echoed into the middle of the
+    // streamed answer; keep them out until stop().
+    echo_guard_ = std::make_unique<EchoGuard>();
+
     // Initialize with resolving text
     {
         std::lock_guard<std::mutex> lock(model_mutex_);
         model_name_ = "Resolving...";
     }
-    
+
     spinner_thread = std::thread(&Loader::run_spinner, this);
 }
 
@@ -86,10 +91,12 @@ void Loader::update_model(const std::string& model_name) {
 void Loader::stop() {
     bool expected = true;
     if (!running.compare_exchange_strong(expected, false)) return;
-    
+
     if (spinner_thread.joinable()) {
         spinner_thread.join();
     }
+
+    echo_guard_.reset();   // restore the terminal before anything else
 
     if (is_tty_) {
         std::cerr << "\n" << std::flush;

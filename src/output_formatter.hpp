@@ -18,7 +18,6 @@ struct FormatContext {
     std::string parse_buffer;
     SyntaxHighlighter::StreamingHighlighter highlighter;  // Current code block highlighter
     SyntaxHighlighter::StreamingHighlighter md_highlighter;  // Markdown text (simple mode)
-    bool is_first_chunk = true;
     std::string md_buffer;
     
     // Stack of enclosing codeblock languages. When a nested block ends we
@@ -27,16 +26,18 @@ struct FormatContext {
     
     // Ghost text state for preview mode
     bool ghost_active = false;
-    size_t ghost_length = 0;
     size_t ghost_hash = 0;
     size_t ghost_lines = 1;
     size_t last_term_width = 0;
     
     // Track display width of last rendered output (for clearing artifacts)
     size_t last_rendered_length = 0;
+
+    // True when the cursor sits at the start of a fresh line. The closing
+    // fence is printed with an absolute column move, so it must never land on
+    // top of the last code line.
+    bool at_line_start = true;
     
-    // Track ghost text length for residue clearing when --md is enabled
-    size_t ghost_text_length = 0;
 
     FormatContext();
     ~FormatContext();

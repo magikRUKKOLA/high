@@ -1,0 +1,25 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	dh_auto_build -- PREFIX=/usr
+
+override_dh_auto_install:
+	dh_auto_install -- PREFIX=/usr DESTDIR=$(CURDIR)/debian/high
+
+override_dh_auto_clean:
+	dh_auto_clean
+	rm -f debian/high.substvars
+	rm -rf debian/high
+
+override_dh_installdocs:
+	dh_installdocs README.md
+	dh_installdocs --link-doc=high
+
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym
+
+override_dh_shlibdeps:
+	dh_shlibdeps --dpkg-shlibdeps-params=--ignore-missing-info

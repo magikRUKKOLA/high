@@ -116,6 +116,16 @@ size_t get_terminal_height();
 bool is_terminal_output();
 
 /*
+ * ghost_fits_on_screen(): Can preview "ghost text" be redrawn in place?
+ *
+ * Ghost text is repainted by stepping back over it with relative cursor
+ * moves (CSI n F). That only works while the whole thing fits on screen:
+ * once a block taller than the terminal has scrolled off, those moves can
+ * no longer reach its first row and every token repaints everything.
+ */
+bool ghost_fits_on_screen(const std::string& text);
+
+/*
  * =============================================================================
  * ANSI String Manipulation
  * =============================================================================
@@ -131,6 +141,13 @@ bool is_terminal_output();
  * =============================================================================
  */
 std::string strip_ansi_codes(const std::string& text);
+
+// Text that came from outside - a client prompt, tool output, a user agent -
+// can carry escape sequences and other control bytes. Printing them raw lets
+// the text drive the terminal: ESC[2J clears everything printed so far.
+// ANSI sequences are removed whole; any remaining control character except
+// newline and tab is dropped.
+std::string sanitize_for_terminal(const std::string& s);
 std::string trim_to_width(const std::string& text, size_t max_width);
 bool ends_with_ansi_reset(const std::string& text);
 
@@ -198,14 +215,5 @@ struct FILEDeleter {
     } 
 };
 using UniqueFILE = std::unique_ptr<FILE, FILEDeleter>;
-
-// Ghost spinner characters for loader animation
-extern const char* GHOST_SPINNERS[];
-extern const size_t GHOST_SPINNER_COUNT;
-
-// Global loader instance management
-class Loader;
-void set_common_loader(Loader* loader);
-Loader* get_common_loader();
 
 #endif

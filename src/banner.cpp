@@ -12,6 +12,15 @@
 #include <csignal>
 #include <cstdlib>
 
+namespace {
+// Set from a signal handler, so the handler itself only performs an
+// async-signal-safe store.  The animation loop notices it and unwinds through
+// cleanup() - which restores the terminal (normal buffer, cursor) - instead of
+// calling std::cout/exit() from inside the handler.
+volatile std::sig_atomic_t g_banner_interrupted = 0;
+void banner_signal_handler(int) { g_banner_interrupted = 1; }
+} // namespace
+
 namespace ANSI {
     constexpr const char* RESET = "\033[0m";
     constexpr const char* HIDE_CURSOR = "\033[?25l";
@@ -424,8 +433,11 @@ public:
     
     void init() {
         std::cout << ANSI::ALT_BUFFER << ANSI::HIDE_CURSOR << ANSI::CLEAR_SCREEN;
-        std::signal(SIGINT, [](int) { std::cout << ANSI::NORM_BUFFER << ANSI::SHOW_CURSOR << ANSI::RESET << ANSI::CLEAR_SCREEN; exit(0); });
-        std::signal(SIGTERM, [](int) { std::cout << ANSI::NORM_BUFFER << ANSI::SHOW_CURSOR << ANSI::RESET << ANSI::CLEAR_SCREEN; exit(0); });
+        // Only set a flag here: doing I/O or calling exit() from a signal
+        // handler is not async-signal-safe.  run() checks the flag and leaves
+        // through cleanup(), which restores the terminal.
+        std::signal(SIGINT, banner_signal_handler);
+        std::signal(SIGTERM, banner_signal_handler);
     }
     
     void cleanup() { std::cout << ANSI::NORM_BUFFER << ANSI::SHOW_CURSOR << ANSI::RESET << ANSI::CLEAR_SCREEN; }
@@ -507,7 +519,7 @@ public:
         
         constexpr float target_frame_time = 1.0f / 30.0f;
         
-        while (running) {
+        while (running && !g_banner_interrupted) {
             auto current_time = std::chrono::high_resolution_clock::now();
             float elapsed = std::chrono::duration<float>(current_time - start_time).count();
             if (duration_seconds > 0 && elapsed >= duration_seconds) break;

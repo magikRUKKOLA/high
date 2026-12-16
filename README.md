@@ -41,7 +41,10 @@ This approach offers the control of real-time streaming with the polish of synta
 ### Build Dependencies
 
 *   **Compiler**: `g++` or `clang` (C++20 support required).
-*   **Libraries**: `libcurl`, `libjansson`.
+*   **Libraries**: `libcurl`, `libjansson`. Optional: `libsqlite3`
+    (caches conversation search, token counts and display metadata) and
+    `zlib` (decompresses gzip responses in `--mitm`). Both are detected at
+    build time; without them those features degrade gracefully.
 
 ### Runtime Dependencies
 
@@ -53,7 +56,8 @@ This approach offers the control of real-time streaming with the polish of synta
 ## Setup
 
 ```bash
-sudo apt install g++ build-essential libcurl4-openssl-dev libjansson-dev
+sudo apt install g++ build-essential libcurl4-openssl-dev libjansson-dev \
+                 libsqlite3-dev zlib1g-dev
 sudo apt install highlight xclip bat fzf gawk
 # 
 make
@@ -73,6 +77,8 @@ sudo make install-extras
 - **Interactive Selection**: TUI interface for browsing conversation history with vim-style keybindings (`-l`)
 - **Flexible Output Modes**: Raw JSON (`-r`), plain text (`-F`), or formatted markdown
 - **Universal Piping**: Reads from stdin and writes to stdout; integrates seamlessly into Unix pipelines
+- **Router Monitor** (`--watch`): live view of an llm.lua router - which backend serves each request, what is streaming right now, and per-backend load
+- **Transparent Proxy** (`--mitm`): point any client at high and watch the traffic it sends, rendered exactly as a normal run would
 - **Extra Utilities**: `pre` for file context injection, `cb` for interactive codeblock extraction
 
 ## Usage
@@ -313,6 +319,10 @@ pre file.txt | high -c "$NEW_ID" --isolate "Message"
 | `/usr/local/share/high/` | Extra utilities (pre, cb) |
 | `/usr/local/bin/pre` | Alias script for pre utility |
 | `/usr/local/bin/cb` | Alias script for cb utility |
+| `~/.config/high/search-index.db` | Search index over the conversations (SQLite) |
+| `~/.config/high/tools.json` | Optional per-tool rendering rules (streamed keys, header field, diff sides) |
+| `~/.config/high/watch/` | Output of extra clients in `--watch` (`client-N.log`) |
+| `~/.config/high/mitm/` | Output of extra clients in `--mitm` (`client-N.log`) |
 
 ## Troubleshooting
 

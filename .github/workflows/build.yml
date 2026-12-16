@@ -1,0 +1,72 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          g++ \
+          libcurl4-openssl-dev \
+          libjansson-dev \
+          libsqlite3-dev \
+          zlib1g-dev \
+          highlight \
+          python3-pytest
+    
+    - name: Build
+      run: make
+    
+    - name: Test
+      run: make test
+    
+    - name: Verify binary
+      run: |
+        ./high --version
+        ./high --help
+
+  debian-package:
+    runs-on: ubuntu-latest
+    container: debian:stable
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Install build dependencies
+      run: |
+        apt-get update
+        apt-get install -y \
+          debhelper \
+          g++ \
+          libcurl4-openssl-dev \
+          libjansson-dev \
+          libsqlite3-dev \
+          zlib1g-dev \
+          highlight \
+          python3-pytest \
+          devscripts \
+          lintian
+    
+    - name: Build package
+      run: make deb-build
+    
+    - name: Run lintian
+      run: |
+        lintian ../high_*.deb || true
+    
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: debian-packages
+        path: ../high_*.deb

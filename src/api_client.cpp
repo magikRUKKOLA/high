@@ -3,6 +3,7 @@
 #include "logger.hpp"
 #include "json_utils.hpp"
 #include <curl/curl.h>
+#include <atomic>
 #include <memory>
 #include <thread>
 #include <chrono>
@@ -85,6 +86,19 @@ std::vector<std::string> APIClient::fetch_models() {
         char error_buffer[CURL_ERROR_SIZE] = {0};
         
         setup_curl_common(curl, url, error_buffer);
+
+        // HIGH_AUTH_TOKEN -> Authorization header (needed when llama-server
+        // was started with --api-key).  curl_slist must outlive the handle.
+        const std::string auth = config.get_auth_token();
+        UniqueSList headers(nullptr);
+        if (!auth.empty()) {
+            struct curl_slist* h =
+                curl_slist_append(nullptr, ("Authorization: Bearer " + auth).c_str());
+            if (h) headers.reset(h);
+        }
+        if (headers)
+            curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+
         curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_callback);
         curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response_data);
         curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 30L);
@@ -242,6 +256,13 @@ bool APIClient::send_chat_request(const std::string& model,
             curl_slist_free_all(raw_headers);
             return false;
         }
+        // HIGH_AUTH_TOKEN -> Authorization header (llama-server --api-key).
+        const std::string auth = config.get_auth_token();
+        if (!auth.empty()) {
+            struct curl_slist* with_auth =
+                curl_slist_append(raw_headers, ("Authorization: Bearer " + auth).c_str());
+            if (with_auth) raw_headers = with_auth;
+        }
         UniqueSList headers(raw_headers);
 
         char error_buffer[CURL_ERROR_SIZE] = {0};
@@ -279,6 +300,13 @@ bool APIClient::send_chat_request(const std::string& model,
                 Logger::error("Chat request HTTP error: code=%ld, content-type=%s",
                              http_code, content_type ? content_type : "unknown");
                 if (http_code == 503 || http_code == 502 || http_code == 504) {
+                    // Retrying after part of the answer was already shown
+                    // would duplicate it - fail instead.
+                    if (parser.emitted()) {
+                        Logger::warn("[API] HTTP %ld after partial output; not retrying",
+                                     http_code);
+                        return false;
+                    }
                     if (attempt < max_retries) {
                         Logger::warn("[API] HTTP %ld, retrying in %ld ms... (%d/%d)",
                                      http_code, retry_delay.count(), attempt + 1, max_retries + 1);
@@ -298,6 +326,13 @@ bool APIClient::send_chat_request(const std::string& model,
                 return false;
             }
 
+            if (parser.emitted()) {
+                // Part of the answer was already displayed; a retry would
+                // print it again.
+                Logger::error("Chat request failed after partial output: %s",
+                              curl_easy_strerror(res));
+                return false;
+            }
             if (attempt < max_retries && is_retryable_error(res)) {
                 Logger::warn("[API] Request failed (%s). Retrying in %ld ms... (%d/%d)",
                              curl_easy_strerror(res), retry_delay.count(), attempt + 1, max_retries + 1);
@@ -313,3 +348,122 @@ bool APIClient::send_chat_request(const std::string& model,
 
     return success;
 }
+/*
+ * Token counting.
+ *
+ * llama-server exposes POST /tokenize ({"content": "..."} -> {"tokens":[...]}),
+ * which is the only way to get an exact count without shipping a tokenizer.
+ * Servers that do not implement it answer 404/400; we remember that and stop
+ * asking, so a missing endpoint costs one request per run rather than one
+ * timeout per save.
+ */
+// One attempt against a specific URL. Returns -1 when it is not there;
+// `http_code` receives the status (0 for a transport failure).
+static long long count_tokens_at(const std::string& url,
+                                const std::string& text, long* http_code) {
+    JsonPtr payload(json_object());
+    if (!payload) return -1;
+    json_object_set_new(payload.get(), "content", json_string(text.c_str()));
+    char* body = json_dumps(payload.get(), JSON_COMPACT);
+    if (!body) return -1;
+    JsonStrPtr body_guard(body);
+
+    const std::string auth = Config::instance().get_auth_token();
+    UniqueSList headers(nullptr);
+    {
+        struct curl_slist* h =
+            curl_slist_append(nullptr, "Content-Type: application/json");
+        if (h && !auth.empty()) {
+            struct curl_slist* h2 = curl_slist_append(
+                h, ("Authorization: Bearer " + auth).c_str());
+            if (!h2) { curl_slist_free_all(h); h = nullptr; }
+            else h = h2;
+        }
+        headers.reset(h);
+    }
+    UniqueCURL curl(curl_easy_init());
+    if (!curl) return -1;
+
+    std::string response_data;
+    char error_buffer[CURL_ERROR_SIZE] = {0};
+    setup_curl_common(curl, url, error_buffer);
+
+    if (headers)
+        curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+
+    curl_easy_setopt(curl.get(), CURLOPT_POST, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body_guard.get());
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_callback);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response_data);
+    // Short: this runs on the way out of a chat turn and must never stall it.
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 3L);
+
+    CURLcode res = curl_easy_perform(curl.get());
+    long code = 0;
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &code);
+    if (http_code) *http_code = code;
+
+    if (res != CURLE_OK || code != 200) {
+        Logger::debug("[API] %s unavailable (%s, HTTP %ld)", url.c_str(),
+                      curl_easy_strerror(res), code);
+        return -1;
+    }
+
+    JsonPtr root(json_loads(response_data.c_str(), 0, nullptr));
+    if (!root) return -1;
+
+    json_t* tokens = json_object_get(root.get(), "tokens");
+    if (json_is_array(tokens))
+        return static_cast<long long>(json_array_size(tokens));
+
+    // Some servers answer with a count instead of the token list.
+    json_t* n = json_object_get(root.get(), "n_tokens");
+    if (json_is_integer(n)) return static_cast<long long>(json_integer_value(n));
+
+    Logger::debug("[API] %s answered without a token list", url.c_str());
+    return -1;
+}
+
+// Set to 0 the first time a server turns out not to implement /tokenize.
+// Shared with tokenize_supported() so callers can tell "this conversation
+// failed" apart from "stop asking, there is no such endpoint".
+static std::atomic<int> g_tokenize_supported{1};
+
+bool APIClient::tokenize_supported() {
+    return g_tokenize_supported.load(std::memory_order_relaxed) != 0;
+}
+
+long long APIClient::count_tokens(const std::string& text) {
+    if (text.empty() || !tokenize_supported()) return -1;
+
+    const Config& config = Config::instance();
+
+    // llama-server serves /tokenize at the root, while LLM_API_BASE usually
+    // ends in /v1 (the OpenAI-compatible prefix). Try both spellings before
+    // giving up on the endpoint.
+    std::string base = config.get_api_base();
+    while (!base.empty() && base.back() == '/') base.pop_back();
+
+    std::vector<std::string> candidates{base + "/tokenize"};
+    if (base.size() > 3 && base.compare(base.size() - 3, 3, "/v1") == 0)
+        candidates.push_back(base.substr(0, base.size() - 3) + "/tokenize");
+
+    long last_code = 0;
+    for (const std::string& url : candidates) {
+        long code = 0;
+        long long n = count_tokens_at(url, text, &code);
+        if (n >= 0) return n;
+        last_code = code;
+    }
+
+    // Only a missing endpoint is permanent. Anything else - 500, a timeout,
+    // a proxy hiccup - may well work next time, so keep trying.
+    if (last_code == 404 || last_code == 405 || last_code == 501) {
+        g_tokenize_supported.store(0, std::memory_order_relaxed);
+        Logger::debug("[API] no /tokenize endpoint; token counts disabled");
+    }
+    return -1;
+}
+
+

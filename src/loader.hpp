@@ -4,7 +4,10 @@
 #include <atomic>
 #include <thread>
 #include <string>
+#include <memory>
 #include <mutex>
+
+class EchoGuard;
 
 class Loader {
 public:
@@ -24,6 +27,8 @@ public:
 
 private:
     std::thread spinner_thread;
+    // Suppresses tty echo while the spinner is drawing.
+    std::unique_ptr<EchoGuard> echo_guard_;
     std::atomic<bool> running{false};
     bool is_tty_{false};
     
