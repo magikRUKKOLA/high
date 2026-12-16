@@ -737,6 +737,8 @@ class ListerTest(unittest.TestCase):
         finally:
             tui.close()
 
+    @unittest.skipIf(os.geteuid() == 0,
+                     "root can delete in a read-only directory")
     def test_failed_delete_keeps_the_row(self):
         """A delete that fails must not remove the row.
 
